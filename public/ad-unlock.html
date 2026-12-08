@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <meta name="color-scheme" content="dark">
+  <title>Unlock alert slot</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="https://sad.adsgram.ai/js/sad.min.js"></script>
+  <style>
+    :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:#0b1020;color:#edf2ff;font:16px system-ui,-apple-system,sans-serif;display:grid;place-items:center;padding:20px}.card{width:min(100%,420px);padding:28px 22px;border:1px solid #26324d;border-radius:20px;background:#111a2e;text-align:center;box-shadow:0 18px 60px #0005}h1{font-size:22px;margin:0 0 12px}p{color:#aab7d0;line-height:1.5}.button{width:100%;border:0;border-radius:12px;padding:14px;background:#72e0b3;color:#07120f;font-weight:700;font-size:16px}.button:disabled{opacity:.5}.status{min-height:24px;font-size:14px;color:#c4cee0}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Watch a rewarded ad</h1>
+    <p>Complete one ad to request one extra alert slot for today. Your slot is granted only after the server verifies AdsGram’s reward callback.</p>
+    <button class="button" id="watch" disabled>Checking Telegram session…</button>
+    <p class="status" id="status" role="status"></p>
+  </main>
+  <script>
+    (()=>{
+      const tg=window.Telegram?.WebApp, button=document.getElementById('watch'), status=document.getElementById('status');
+      const blockId=__ADSGRAM_REWARD_BLOCK_ID__;
+      if(!tg?.initData){status.textContent='Open this page from the bot in Telegram.';return}
+      tg.ready();
+      fetch('/api/verify-init',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({initData:tg.initData})})
+        .then(r=>r.ok?r.json():Promise.reject(new Error('Telegram session verification failed')))
+        .then(result=>{
+          if(!result.ok||!result.userId)throw new Error('Telegram session verification failed');
+          if(!blockId)throw new Error('Rewarded ads are not configured.');
+          button.disabled=false;button.textContent='Watch ad';
+          button.addEventListener('click',async()=>{
+            button.disabled=true;status.textContent='Loading rewarded ad…';
+            try{
+              if(!window.Adsgram?.init)throw new Error('Rewarded ad is temporarily unavailable.');
+              const controller=window.Adsgram.init({blockId});
+              await controller.show();
+              status.textContent='Reward result received. The server will update your alert slots after confirming the reward.';
+            }catch(error){status.textContent=error?.message||'Ad was not completed. Please try again.'}
+            finally{button.disabled=false}
+          });
+        }).catch(error=>{status.textContent=error.message||'Could not verify Telegram session.';button.disabled=true});
+    })();
+  </script>
+</body>
+</html>
