@@ -10,11 +10,15 @@ export const TIERS = Object.freeze({
 const RANK = { starter: 1, trader: 2, pro: 3, whale: 4 };
 
 export async function sendTelegram(env, method, payload) {
-  const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
-  });
-  if (!response.ok) { try { await response.body?.cancel(); } catch {} return { ok: false, status: response.status }; }
-  try { return await response.json(); } catch { return { ok: false }; }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), method === 'answerPreCheckoutQuery' ? 8000 : 10000);
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal
+    });
+    if (!response.ok) { try { await response.body?.cancel(); } catch {} return { ok: false, status: response.status }; }
+    try { return await response.json(); } catch { return { ok: false }; }
+  } catch { return { ok: false }; } finally { clearTimeout(timer); }
 }
 
 export async function createPurchaseIntent(env, tgId, tier, now = Math.floor(Date.now() / 1000)) {

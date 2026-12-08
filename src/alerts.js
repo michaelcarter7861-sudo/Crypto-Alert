@@ -131,11 +131,13 @@ export async function cronTick(event, env) {
   const groups = new Map();
   for (const row of rows) { if (!groups.has(row.chain)) groups.set(row.chain, new Map()); groups.get(row.chain).set(row.pair_address, row); }
   const priceMap = new Map();
+  const requestedPairKeys = new Set();
   let fetchCount = 0;
   for (const [chain, pairs] of groups) {
     const addresses = [...pairs.keys()];
-    for (let i = 0; i < addresses.length && fetchCount < 8; i += maxPairs) {
+    for (let i = 0; i < addresses.length && fetchCount < 6; i += maxPairs) {
       const part = addresses.slice(i, i + maxPairs); fetchCount++;
+      for (const address of part) requestedPairKeys.add(`${chain}:${String(address).toLowerCase()}`);
       const response = await fetch(`https://api.dexscreener.com/latest/dex/pairs/${chain}/${part.map(encodeURIComponent).join(',')}`);
       if (!response.ok) { try { await response.body?.cancel(); } catch {} continue; }
       try {
@@ -147,21 +149,25 @@ export async function cronTick(event, env) {
       } catch {}
     }
   }
-  const changes = [], claims = [];
+  const rowsToProcess = rows.filter(row => requestedPairKeys.has(`${row.chain}:${String(row.pair_address).toLowerCase()}`));
+  const changes = [], claims = [], missingNotices = [];
   let reResolveCount = 0;
-  for (const row of rows) {
+  for (const row of rowsToProcess) {
     const pair = priceMap.get(`${row.chain}:${String(row.pair_address).toLowerCase()}`);
     const liq = Number(pair?.liquidity?.usd);
     const healthy = pair && Number.isFinite(liq) && liq > 0;
     if (!healthy) {
       const miss = row.miss_since || now;
       changes.push({ id: row.id, status: row.status, miss_since: miss });
-      if (row.miss_since && now - row.miss_since >= 86400) changes.push({ id: row.id, status: 'pair_missing', miss_since: row.miss_since });
+      if (row.miss_since && now - row.miss_since >= 86400) {
+        changes.push({ id: row.id, status: 'pair_missing', miss_since: row.miss_since });
+        missingNotices.push({ tg_id: row.tg_id, symbol: row.symbol, id: row.id });
+      }
       else if (row.miss_since && now - row.miss_since >= 600 && reResolveCount < 2) {
         reResolveCount++;
         const resolved = await resolveToken(row.ca, row.chain);
         const best = resolved.matches?.[0]?.pair;
-        if (best && best.pairAddress !== row.pair_address) changes.push({ id: row.id, pair_address: best.pairAddress, miss_since: null });
+        if (best && best.pairAddress !== row.pair_address) changes.push({ id: row.id, pair_address: best.pairAddress, cadence: row.cadence === 1 ? 1 : 2 + (String(best.pairAddress).codePointAt(String(best.pairAddress).length - 1) % 2), miss_since: null });
       }
       continue;
     }
@@ -179,12 +185,16 @@ export async function cronTick(event, env) {
     }
   }
   if (changes.length) {
-    const json = JSON.stringify(changes);
-    const upd = await env.DB.prepare(`UPDATE alerts SET status=COALESCE(json_extract((SELECT value FROM json_each(?) WHERE json_extract(value,'$.id')=alerts.id),'$.status'),status), miss_since=CASE WHEN json_type((SELECT value FROM json_each(?) WHERE json_extract(value,'$.id')=alerts.id),'$.miss_since')='null' THEN NULL ELSE COALESCE(json_extract((SELECT value FROM json_each(?) WHERE json_extract(value,'$.id')=alerts.id),'$.miss_since'),miss_since) END, pair_address=COALESCE(json_extract((SELECT value FROM json_each(?) WHERE json_extract(value,'$.id')=alerts.id),'$.pair_address'),pair_address) WHERE id IN (SELECT json_extract(value,'$.id') FROM json_each(?))`).bind(json, json, json, json, json).run();
+    const merged = new Map();
+    for (const change of changes) merged.set(change.id, { ...(merged.get(change.id) || {}), ...change });
+    const json = JSON.stringify([...merged.values()]);
+    const upd = await env.DB.prepare(`UPDATE alerts SET status=COALESCE(json_extract((SELECT value FROM json_each(?) WHERE json_extract(value,'$.id')=alerts.id),'$.status'),status), miss_since=CASE WHEN json_type((SELECT value FROM json_each(?) WHERE json_extract(value,'$.id')=alerts.id),'$.miss_since')='null' THEN NULL ELSE COALESCE(json_extract((SELECT value FROM json_each(?) WHERE json_extract(value,'$.id')=alerts.id),'$.miss_since'),miss_since) END, pair_address=COALESCE(json_extract((SELECT value FROM json_each(?) WHERE json_extract(value,'$.id')=alerts.id),'$.pair_address'),pair_address),cadence=COALESCE(json_extract((SELECT value FROM json_each(?) WHERE json_extract(value,'$.id')=alerts.id),'$.cadence'),cadence) WHERE id IN (SELECT json_extract(value,'$.id') FROM json_each(?))`).bind(json, json, json, json, json, json).run();
     readsToday += Number(upd.meta?.rows_read || 0);
   }
   const tgBlock = Number(states.tg_block_until || 0);
-  const toClaim = tgBlock > now ? [] : claims.slice(0, 10);
+  const noticeLimit = Math.min(10, missingNotices.length);
+  const toClaim = tgBlock > now ? [] : claims.slice(0, 10 - noticeLimit);
+  let sentTelegram = 0, retryBlock = 0, sendPaused = false;
   if (toClaim.length) {
     const ids = JSON.stringify(toClaim.map(x => x.id));
     const claimRes = await env.DB.prepare("UPDATE alerts SET status='sending',lease_until=?,send_attempts=send_attempts+1 WHERE id IN (SELECT value FROM json_each(?)) AND status='armed' RETURNING id").bind(now + 120, ids).all();
@@ -196,11 +206,11 @@ export async function cronTick(event, env) {
       sendResults.push(...group);
       if (group.some(x => x.result.http === 429)) break;
     }
+    sentTelegram = sendResults.length;
     const delivery = [];
-    let retryBlock = 0;
     for (const { item, result } of sendResults) {
       if (result.data?.ok === true && result.data.result?.message_id) delivery.push({ id: item.id, status: 'triggered_waiting_deadband', price: item.value, fire: 1, fires_today: item.fires_today, fires_date: item.fires_date });
-      else if (result.http === 429) { delivery.push({ id: item.id, status: 'armed' }); retryBlock = now + Math.max(1, Number(result.data?.parameters?.retry_after) || 30); break; }
+      else if (result.http === 429) { delivery.push({ id: item.id, status: 'armed' }); retryBlock = now + Math.max(1, Number(result.data?.parameters?.retry_after) || 30); sendPaused = true; break; }
       else if (result.http === 403 || (result.http === 400 && JSON.stringify(result.data || {}).toLowerCase().includes('chat not found'))) delivery.push({ id: item.id, blocked: 1 });
       else delivery.push({ id: item.id, status: 'delivery_unknown' });
     }
@@ -218,8 +228,17 @@ export async function cronTick(event, env) {
     }
     if (retryBlock) await writeState(env, { tg_block_until: retryBlock });
   }
-  const overflow = rows.length === 80;
-  const nextCursor = overflow ? [rows.at(-1).chain, rows.at(-1).pair_address, rows.at(-1).id] : ['', '', 0];
+  if (tgBlock <= now && !sendPaused) {
+    const notices = missingNotices.slice(0, Math.max(0, 10 - sentTelegram));
+    for (let i = 0; i < notices.length; i += 5) {
+      const group = await Promise.all(notices.slice(i, i + 5).map(item => telegramSend(env, item.tg_id, `⚫ ${item.symbol}: pair #${item.id} has been missing for 24 hours and was marked pair_missing.`)));
+      sentTelegram += group.length;
+      if (group.some(result => result.http === 429)) break;
+    }
+  }
+  const overflow = rowsToProcess.length < rows.length || rows.length === 80;
+  const cursorRow = rowsToProcess.at(-1);
+  const nextCursor = overflow && cursorRow ? [cursorRow.chain, cursorRow.pair_address, cursorRow.id] : ['', '', 0];
   await writeState(env, { [cursorKey]: JSON.stringify(nextCursor), [dateKey]: date, [readsKey]: readsToday });
 }
 
