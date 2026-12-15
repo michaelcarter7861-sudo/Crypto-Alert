@@ -1,0 +1,15 @@
+{
+  "name": "zinda-parchi-crypto-alert",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute DB --remote --file=./schema.sql",
+    "check": "node --check src/index.js && node --check src/utils.js && node --check src/scanner.js && node --check src/alerts.js && node --check src/monetization.js && wrangler deploy --dry-run"
+  },
+  "devDependencies": {
+    "wrangler": "^4.20.0"
+  }
+}

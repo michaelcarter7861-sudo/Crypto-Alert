@@ -1,0 +1,26 @@
+name = "zinda-parchi-crypto-alert"
+main = "src/index.js"
+compatibility_date = "2026-12-08"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "zinda-parchi"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = true
+
+[vars]
+MAX_PAIRS_PER_BATCH = "30"
+ADSGRAM_ENABLED = "false"
+ADSGRAM_BLOCK_ID = ""
+ADSGRAM_REWARD_BLOCK_ID = ""
+REF_URL_SOL = ""
+REF_URL_EVM = ""
+PUBLIC_BASE_URL = "https://REPLACE_WITH_WORKER_HOST"
+
+[triggers]
+crons = ["* * * * *", "0-58/2 * * * *", "1-59/2 * * * *"]
